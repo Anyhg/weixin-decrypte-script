@@ -2,7 +2,7 @@ import os
 import sys
 import csv
 import io
-from flask import Flask, request, jsonify, Response
+from flask import Flask, request, jsonify, Response, send_from_directory
 from flask_cors import CORS
 
 from db_service import DBService
@@ -10,6 +10,19 @@ from decrypt_engine import ensure_decrypted, scan_keys_from_memory
 
 app = Flask(__name__)
 CORS(app)
+
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+
+
+@app.route("/")
+def _web_index():
+    return send_from_directory(WEB_DIR, "index.html")
+
+
+@app.route("/web/<path:filename>")
+def _web_static(filename):
+    return send_from_directory(WEB_DIR, filename)
+
 
 db_service = None
 
@@ -41,7 +54,7 @@ def handle_chatlog():
     fmt = request.args.get("format", "json").lower()
 
     if not talker:
-        return jsonify({"error": "talker parameter is required"}), 400
+        return jsonify({"error": "缺少 talker 参数：请提供会话ID（可从 /api/v1/session 获取）"}), 400
 
     if limit < 0:
         limit = 50
