@@ -125,6 +125,8 @@ class DBService:
         self._name2id_cache = {}
         self._contact_cache = {}
         self._chatroom_cache = {}
+        self._snap_files = {}   # path -> (ver, temp_path)
+        self._snap_seq = 0
         self._initialized = False
 
     def init(self):
@@ -156,14 +158,48 @@ class DBService:
         print(f"[DBService] message_dbs: {len(self._message_dbs)} files")
         print(f"[DBService] media_db: {self._media_db}")
 
-    def _open_db(self, path: str) -> sqlite3.Connection:
-        temp_path = os.path.join(self._temp_dir, os.path.basename(path))
-        if not os.path.exists(temp_path):
-            shutil.copy2(path, temp_path)
+    def _file_ver(self, path: str):
+        """源文件版本：(主库, -wal, -shm) 的 (mtime, size) 组合。源一有更新就变。"""
+        v = []
+        for pth in (path, path + "-wal", path + "-shm"):
+            try:
+                v.append((os.path.getmtime(pth), os.path.getsize(pth)))
+            except OSError:
+                v.append((0, 0))
+        return tuple(v)
 
+    def _open_db(self, path: str) -> sqlite3.Connection:
+        """按源文件版本取快照：源（含 -wal）没变就复用，变了就换一份新的临时快照，
+        从而实时反映微信最新落盘的数据。使用版本化文件名，避免 Windows 下覆盖已打开文件。"""
+        ver = self._file_ver(path)
+        entry = self._snap_files.get(path)
+        if entry is None or entry[0] != ver:
+            self._snap_seq += 1
+            new_temp = os.path.join(self._temp_dir, f"{os.path.basename(path)}.{self._snap_seq}.db")
+            shutil.copy2(path, new_temp)
+            old_temp = entry[1] if entry else None
+            self._snap_files[path] = (ver, new_temp)
+            if old_temp and os.path.exists(old_temp):
+                try:
+                    os.remove(old_temp)
+                except OSError:
+                    pass
+        temp_path = self._snap_files[path][1]
         conn = sqlite3.connect(temp_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         return conn
+
+    def reload(self):
+        """重新加载名称/联系人/群缓存（数据库刷新后调用）。"""
+        self._name2id_cache = {}
+        self._contact_cache = {}
+        self._chatroom_cache = {}
+        try:
+            self._load_name2id()
+            self._load_contacts()
+            self._load_chatrooms()
+        except Exception as e:
+            print(f"[DBService] reload error: {e}")
 
     def _load_name2id(self):
         for db_path in self._message_dbs:

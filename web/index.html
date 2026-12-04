@@ -268,6 +268,7 @@ const app = createApp({
     if(talker){ this.openChat(talker, sp.get('title') || talker); }
     else if(q){ this.globalKeyword = q; this.doSearch(); }
     setInterval(this.checkHealth, 15000);
+    this._pollTimer = setInterval(this.pollLatest, 8000);
   },
   methods:{
     async api(path, params){
@@ -362,6 +363,20 @@ const app = createApp({
       finally{ this.loadingMsgs=false; this.scrollBottom(); }
     },
     scrollBottom(){ this.$nextTick(()=>{ const el=this.$refs.msgScroll; if(el) el.scrollTop = el.scrollHeight; }); },
+    async pollLatest(){
+      // 仅在"聊天视图 + 停在最新一页"时静默刷新，避免打扰翻看历史
+      if(!this.current || this.showSearch || this.loadingMsgs) return;
+      const lastPage = Math.max(1, Math.ceil(this.msgTotal / this.msgPageSize));
+      if(this.msgPage !== lastPage) return;
+      try{
+        const offset = (this.msgPage-1)*this.msgPageSize;
+        const r = await this.api('/api/v1/chatlog', Object.assign({ talker:this.current.talker, limit:this.msgPageSize, offset }, this.filterParams()));
+        const newLast = Math.max(1, Math.ceil((r.total||0) / this.msgPageSize));
+        if(newLast !== this.msgPage){ this.msgPage = newLast; await this.loadPage(); }
+        else { this.messages = r.items||[]; this.msgTotal = r.total||0; }
+        this.scrollBottom();
+      }catch(e){ /* 静默 */ }
+    },
     exportChat(fmt){
       if(!this.current) return;
       const url = new URL('/api/v1/chatlog', window.location.origin);

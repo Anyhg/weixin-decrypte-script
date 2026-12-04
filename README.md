@@ -19,6 +19,8 @@ python api_server.py "D:\Users\<你>\Documents\xwechat_files\<wxid>_xxxx"
 ```
 浏览器打开 **http://127.0.0.1:5050/** 即为可视化界面。
 
+> 服务保持运行时会**每 5 秒自动检测并解密新消息**（微信需保持登录），网页聊天窗口也会自动刷新；也可手动 `POST /api/v1/refresh`。用 `--interval 秒` 改间隔、`--no-watch` 关闭自动刷新。
+
 > **路径直接用引号写全**，不要用 `set DIR=...` + `%DIR%`（那是 cmd 语法，在 Git Bash 里不生效）。
 > `extract_keys_v4.py` 必须在微信**已登录**状态下运行。
 
@@ -41,6 +43,7 @@ python api_server.py "D:\Users\<你>\Documents\xwechat_files\<wxid>_xxxx"
 | `/api/v1/chatroom` | 群聊列表 | `keyword` `limit` `offset` |
 | `/api/v1/chatlog` | **聊天记录** | `talker`(必填,逗号分隔多个) `time`(如 `2026-01-01` 或 `2026-01-01,2026-12-31`) `sender` `keyword` `limit` `offset` `format` |
 | `/api/v1/search` | 全库全文搜索 | `keyword`(必填) `limit` `offset` |
+| `/api/v1/refresh` | 立即刷新最新消息（POST/GET） | — |
 
 示例：
 ```bash

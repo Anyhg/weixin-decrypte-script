@@ -1,5 +1,8 @@
 import os
 import sys
+import time
+import json
+import threading
 import csv
 import io
 from flask import Flask, request, jsonify, Response, send_from_directory
@@ -10,6 +13,106 @@ from decrypt_engine import ensure_decrypted, scan_keys_from_memory
 
 app = Flask(__name__)
 CORS(app)
+
+# ---------------------------------------------------------------------------
+# 实时刷新：微信运行中会持续写入源库（含 -wal），这里按源库 mtime 变化
+# 增量重新解密 .decrypted.db，并让 DBService 换用新快照，实现"最新消息"同步。
+# ---------------------------------------------------------------------------
+import glob
+from decrypt_final_v4 import verify_enc_key, decrypt_file, snapshot as _snap, quick_check
+import tempfile as _tempfile
+
+_KEYS = {}
+_REFRESH_LOCK = threading.Lock()
+_REFRESH_STATE = {"enabled": False, "last_run": "", "last_updated": [], "interval": 5}
+
+
+def _db_storage_of(path):
+    return os.path.dirname(os.path.dirname(os.path.abspath(path)))
+
+
+def _find_source_for_decrypted(dec_path):
+    base = dec_path[:-len(".decrypted.db")] + ".db"
+    return base if os.path.exists(base) else None
+
+
+def _refresh_once(auto=True):
+    """扫描所有 *decred.db，若其源库(含-wal/-shm)更新了，则重新解密。返回更新的列表。"""
+    global db_service
+    updated = []
+    if not _KEYS:
+        return updated
+    # 收集 .decrypted.db
+    for dec in glob.glob(os.path.join(os.environ.get("WX_DB_STORAGE", ""), "**", "*.decrypted.db"), recursive=True):
+        src = _find_source_for_decrypted(dec)
+        if not src:
+            continue
+        try:
+            src_mt = max(os.path.getmtime(src),
+                         os.path.getmtime(src + "-wal") if os.path.exists(src + "-wal") else 0,
+                         os.path.getmtime(src + "-shm") if os.path.exists(src + "-shm") else 0)
+            dec_mt = os.path.getmtime(dec)
+        except OSError:
+            continue
+        # 源更新晚于解密结果（留 1s 余量避免边界）
+        if src_mt <= dec_mt + 0.5:
+            continue
+        # 需要该库的密钥
+        salt = None
+        try:
+            with open(src, "rb") as f:
+                salt = f.read(16).hex()
+        except OSError:
+            continue
+        key_hex = _KEYS.get(salt)
+        if not key_hex:
+            continue
+        ek = bytes.fromhex(key_hex)
+        tmpdir = _tempfile.mkdtemp(prefix="wx4_refresh_")
+        try:
+            snap = _snap(src, tmpdir)
+            tmp_dst = dec + ".refreshing"
+            decrypt_file(snap, tmp_dst, ek)
+            if quick_check(tmp_dst):
+                os.replace(tmp_dst, dec)   # 原子替换，避免读到写了一半的文件
+                updated.append(os.path.relpath(dec, os.environ.get("WX_DB_STORAGE", "")))
+            elif os.path.exists(tmp_dst):
+                os.remove(tmp_dst)
+        except Exception as e:
+            print(f"[Refresh] {os.path.basename(dec)} 失败: {e}")
+        finally:
+            import shutil as _sh
+            _sh.rmtree(tmpdir, ignore_errors=True)
+    if updated:
+        _REFRESH_STATE["last_updated"] = updated
+        _REFRESH_STATE["last_run"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        # 让 DBService 下次查询换用新快照 + 重载缓存
+        if db_service is not None:
+            try:
+                db_service.reload()
+            except Exception:
+                pass
+        print(f"[Refresh] 已更新 {len(updated)} 个库: {updated}")
+    return updated
+
+
+def _auto_refresh_loop():
+    while _REFRESH_STATE["enabled"]:
+        try:
+            with _REFRESH_LOCK:
+                _refresh_once(auto=True)
+        except Exception as e:
+            print(f"[Refresh] error: {e}")
+        time.sleep(_REFRESH_STATE["interval"])
+
+
+@app.route("/api/v1/refresh", methods=["POST", "GET"])
+def handle_refresh():
+    with _REFRESH_LOCK:
+        updated = _refresh_once(auto=False)
+    return jsonify({"updated": updated, "count": len(updated),
+                    "last_run": _REFRESH_STATE["last_run"]})
+
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
@@ -226,6 +329,8 @@ def main():
     parser.add_argument("--host", default="0.0.0.0", help="Host to bind (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=5050, help="Port to bind (default: 5050)")
     parser.add_argument("--debug", action="store_true", help="Enable debug mode")
+    parser.add_argument("--no-watch", action="store_true", help="关闭自动刷新最新消息")
+    parser.add_argument("--interval", type=int, default=5, help="自动刷新间隔(秒),默认5")
     args = parser.parse_args()
 
     if args.data_dir is None:
@@ -269,8 +374,27 @@ def main():
         print("[API] Skipping decryption (--no-decrypt)")
 
     print(f"[API] Initializing database service...")
+    os.environ["WX_DB_STORAGE"] = os.path.abspath(db_storage)
+    # 装载每库密钥（用于后台增量重新解密）
+    try:
+        _kp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wx4_keys.json")
+        if os.path.exists(_kp):
+            _d = json.load(open(_kp, encoding="utf-8"))
+            for _rel, _info in _d.items():
+                if isinstance(_info, dict) and _info.get("salt"):
+                    _KEYS[_info["salt"]] = _info["enc_key"]
+    except Exception as _e:
+        print(f"[API] load wx4_keys.json error: {_e}")
+
     db_service = DBService(db_storage)
     db_service.init()
+
+    # 启动自动刷新线程（可用 --no-watch 关闭；--interval 秒调整）
+    if not args.no_watch:
+        _REFRESH_STATE["enabled"] = True
+        _REFRESH_STATE["interval"] = args.interval
+        threading.Thread(target=_auto_refresh_loop, daemon=True).start()
+        print(f"[API] 自动刷新已开启（每 {args.interval}s 检查一次；POST /api/v1/refresh 可手动刷新）")
 
     print(f"\n[API] Starting server on http://{args.host}:{args.port}")
     print(f"\nAPI Endpoints:")
